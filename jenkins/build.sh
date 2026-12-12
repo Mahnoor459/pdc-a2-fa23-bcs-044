@@ -9,7 +9,7 @@
 set -euo pipefail
 
 ROLL="fa23-bcs-044"
-KERNEL_ID="${KAGGLE_USERNAME}/${ROLL}-food101-train"
+BASE_SLUG="${ROLL}-food101-train"
 BATCH_DS="${KAGGLE_USERNAME}/${ROLL}-batches"
 CKPT_DS="${KAGGLE_USERNAME}/${ROLL}-checkpoint"
 IMAGE="${DOCKERHUB_USER}/${ROLL}-food101"
@@ -17,7 +17,9 @@ CONTAINER="food101"
 APP_PORT="${APP_PORT:-8000}"
 APP_URL="${APP_URL:-http://localhost:${APP_PORT}}"
 ACCELERATOR="${KAGGLE_ACCELERATOR:-NvidiaTeslaT4}"     # GPU T4 x2 on Kaggle
-KERNEL_TIMEOUT_SEC=2400                                # 40 minutes
+KERNEL_TIMEOUT_SEC=3000                                # 50 minutes (grader waits up to 60)
+REPUSH_AFTER_SEC=720                                   # still QUEUED after 12 min -> push a fresh kernel
+MAX_REPUSH=2
 export PATH="/opt/kaggle-venv/bin:${PATH}"
 
 WORK="$(mktemp -d)"
@@ -58,44 +60,74 @@ wait_dataset_ready "$BATCH_DS"
 sleep 30   # give Kaggle a moment so the kernel mounts the new version
 
 echo "================ Step 2: start retraining on Kaggle ================"
-cp -r kaggle "$WORK/kernel"
-sed -i "s/YOUR_KAGGLE_USERNAME/${KAGGLE_USERNAME}/g" "$WORK/kernel/kernel-metadata.json"
-cat "$WORK/kernel/kernel-metadata.json"
+# Every push uses a NEW kernel slug (…-train-b<BUILD>[-r<n>]): a new run never waits behind an
+# older version of the same kernel that is still sitting in Kaggle's GPU queue.
 PUSH_HELP="$(kaggle kernels push --help 2>&1 || true)"
-if grep -q -- "--accelerator" <<< "$PUSH_HELP"; then
-  kaggle kernels push -p "$WORK/kernel" --accelerator "$ACCELERATOR"
-else
-  echo "WARNING: this kaggle CLI has no --accelerator option; pushing with the kernel's default GPU"
-  kaggle kernels push -p "$WORK/kernel"
-fi
+push_kernel() {                 # $1 = slug
+  rm -rf "$WORK/kernel"
+  cp -r kaggle "$WORK/kernel"
+  python3 - "$WORK/kernel/kernel-metadata.json" "${KAGGLE_USERNAME}/$1" "$1" <<'PY'
+import json, sys
+p, kid, title = sys.argv[1:]
+m = json.load(open(p))
+m["id"], m["title"] = kid, title
+m["dataset_sources"] = [d.replace("YOUR_KAGGLE_USERNAME", kid.split("/")[0]) for d in m["dataset_sources"]]
+json.dump(m, open(p, "w"), indent=2)
+PY
+  cat "$WORK/kernel/kernel-metadata.json"
+  if grep -q -- "--accelerator" <<< "$PUSH_HELP"; then
+    kaggle kernels push -p "$WORK/kernel" --accelerator "$ACCELERATOR"
+  else
+    echo "WARNING: this kaggle CLI has no --accelerator option; pushing with the kernel's default GPU"
+    kaggle kernels push -p "$WORK/kernel"
+  fi
+}
+SLUG="${BASE_SLUG}-b${BUILD_NUMBER}"
+KERNEL_ID="${KAGGLE_USERNAME}/${SLUG}"
+push_kernel "$SLUG"
 
-echo "================ Step 3: wait for the Kaggle run (timeout 40 min) ================"
+echo "================ Step 3: wait for the Kaggle run (timeout $(( KERNEL_TIMEOUT_SEC / 60 )) min) ================"
 START=$(date +%s)
+PUSHED_AT=$START
+REPUSHES=0
 SEEN_ACTIVE=0
 sleep 30
 while true; do
-  ELAPSED=$(( $(date +%s) - START ))
+  NOW=$(date +%s)
+  ELAPSED=$(( NOW - START ))
   S="$(kaggle kernels status "$KERNEL_ID" 2>&1 || true)"
   echo "    [$(( ELAPSED / 60 )) min $(( ELAPSED % 60 )) s] $S"
   if echo "$S" | grep -qi "has status"; then
-    if echo "$S" | grep -qiE "running|queued"; then
+    if echo "$S" | grep -qi "running"; then
       SEEN_ACTIVE=1
+    elif echo "$S" | grep -qi "queued"; then
+      if [ $(( NOW - PUSHED_AT )) -ge "$REPUSH_AFTER_SEC" ] && [ "$REPUSHES" -lt "$MAX_REPUSH" ] \
+         && [ $(( KERNEL_TIMEOUT_SEC - ELAPSED )) -gt 900 ]; then
+        REPUSHES=$(( REPUSHES + 1 ))
+        SLUG="${BASE_SLUG}-b${BUILD_NUMBER}-r${REPUSHES}"
+        KERNEL_ID="${KAGGLE_USERNAME}/${SLUG}"
+        echo "Still QUEUED after $(( REPUSH_AFTER_SEC / 60 )) min -> pushing a fresh kernel: $KERNEL_ID"
+        push_kernel "$SLUG"
+        PUSHED_AT=$(date +%s)
+        SEEN_ACTIVE=0
+        sleep 30
+        continue
+      fi
     elif echo "$S" | grep -qiE "error|cancel"; then
       echo "ERROR: Kaggle run failed. Last lines of its log:"
       kaggle kernels output "$KERNEL_ID" -p "$WORK/failed" >/dev/null 2>&1 || true
       tail -n 40 "$WORK"/failed/*.log 2>/dev/null || true
       exit 1
     elif echo "$S" | grep -qi "complete"; then
-      # right after a push Kaggle may still report the PREVIOUS run as complete
-      if [ "$SEEN_ACTIVE" = 1 ] || [ "$ELAPSED" -gt 300 ]; then break; fi
+      if [ "$SEEN_ACTIVE" = 1 ] || [ $(( NOW - PUSHED_AT )) -gt 120 ]; then break; fi
     fi
   fi
   if [ "$ELAPSED" -ge "$KERNEL_TIMEOUT_SEC" ]; then
-    echo "ERROR: Kaggle run did not finish within 40 minutes"; exit 1
+    echo "ERROR: Kaggle run did not finish within $(( KERNEL_TIMEOUT_SEC / 60 )) minutes"; exit 1
   fi
   sleep 30
 done
-echo "Kaggle run finished after $(( ($(date +%s) - START) / 60 )) min"
+echo "Kaggle run $KERNEL_ID finished after $(( ($(date +%s) - START) / 60 )) min"
 
 echo "================ Step 4: download model.pt and metrics.json ================"
 mkdir -p "$WORK/out"
